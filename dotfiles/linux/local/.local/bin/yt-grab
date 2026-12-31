@@ -18,7 +18,7 @@ else
   FORM_TEXT="Download to $TARGET_DIR"
 fi
 
-# Single form: URL + optional cookies-from-browser
+# Single form: URL + optional cookies-from-browser + quality
 FORM_OUT="$(
   zenity --forms \
     --title="yt-dlp download" \
@@ -26,6 +26,8 @@ FORM_OUT="$(
     --add-entry="URL" \
     --add-combo="Cookies from browser (optional)" \
     --combo-values="none|brave|chrome|chromium|edge|firefox|opera|safari|vivaldi" \
+    --add-combo="Quality" \
+    --combo-values="Best available|1080p VP9|H.264 (most compatible)" \
     --separator="|" \
     --width=480 \
   2>/dev/null || true
@@ -33,6 +35,7 @@ FORM_OUT="$(
 
 URL="$(echo "$FORM_OUT" | cut -d'|' -f1 | xargs)"
 BROWSER="$(echo "$FORM_OUT" | cut -d'|' -f2 | xargs)"
+QUALITY="$(echo "$FORM_OUT" | cut -d'|' -f3 | xargs)"
 
 if [[ -z "$URL" ]]; then
   exit 0
@@ -43,15 +46,34 @@ if [[ -n "$BROWSER" && "$BROWSER" != "none" ]]; then
   COOKIE_FLAG=(--cookies-from-browser "$BROWSER")
 fi
 
+# -S sets a preference, not a requirement: if a site lacks the chosen format,
+# yt-dlp takes the closest one instead of failing.
+QUALITY_FLAG=()
+case "$QUALITY" in
+  "1080p VP9") QUALITY_FLAG=(-S "res:1080,vcodec:vp9") ;;
+  "H.264"*) QUALITY_FLAG=(-S "vcodec:h264,res:1080,acodec:aac") ;;
+esac
+
 mkdir -p "$TARGET_DIR"
+
+# Full yt-dlp output, so the error can be shown if the download fails
+LOG="$(mktemp)"
+trap 'rm -f "$LOG"' EXIT
 
 # Download:
 # -P sets destination directory in yt-dlp. :contentReference[oaicite:1]{index=1}
 # Output template keeps it tidy under that directory.
 OUT_TMPL="%(title).200s [%(id)s].%(ext)s"
+if (( ${#QUALITY_FLAG[@]} )); then
+  # Name the format too, e.g. [1920x1080 vp09]. Otherwise a second quality of
+  # the same video gets the same name and yt-dlp skips it as already downloaded.
+  OUT_TMPL="%(title).200s [%(id)s] [%(resolution)s %(vcodec.:4)s].%(ext)s"
+fi
 
 # Cap progress at 99 during download; send 100 only after yt-dlp fully
 # finishes (merge, embed, cleanup) so --auto-close fires at the right time.
+# 100 is sent on failure too, so the progress window closes before the error.
+set +e
 {
   yt-dlp \
     -P "$TARGET_DIR" \
@@ -61,16 +83,36 @@ OUT_TMPL="%(title).200s [%(id)s].%(ext)s"
     --no-mtime \
     --newline \
     "${COOKIE_FLAG[@]}" \
+    "${QUALITY_FLAG[@]}" \
     "$URL" 2>&1 \
+    | tee "$LOG" \
     | stdbuf -oL grep --line-buffered -oP '\d+(\.\d+)?(?=%)' \
     | stdbuf -oL awk -F. '{v=int($1); print (v>=100 ? 99 : v); fflush()}'
+  status=${PIPESTATUS[0]}
   echo 100
+  exit "$status"
 } | zenity --progress \
       --title="yt-dlp" \
       --text="Downloading..." \
       --auto-close \
       --auto-kill \
       2>/dev/null
+STATUS=${PIPESTATUS[0]}
+set -e
+
+if [[ "$STATUS" -ne 0 ]]; then
+  ERROR_TEXT="$(grep '^ERROR' "$LOG" | tail -n 5 || true)"
+  if [[ -z "$ERROR_TEXT" ]]; then
+    ERROR_TEXT="$(tail -n 5 "$LOG")"
+  fi
+  zenity --error \
+    --no-markup \
+    --title="yt-dlp failed" \
+    --text="${ERROR_TEXT:-yt-dlp stopped with exit code $STATUS}" \
+    --width=480 \
+    2>/dev/null || true
+  exit "$STATUS"
+fi
 
 notify-send "yt-dlp" "Done: $URL → $TARGET_DIR"
 
